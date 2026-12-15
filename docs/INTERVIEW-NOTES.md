@@ -46,7 +46,8 @@ migrates it first. The same migrations and RLS policies run in every database (`
 Per-tenant token bucket in Redis (`scripts/token_bucket.lua`): refill and take in one Lua script, using Redis `TIME`
 so every API instance shares one clock. Bucket size and refill rate come from the tenant's plan. Over the limit is
 `429` with `Retry-After` (at least 1 second). Redis unreachable: the limiter fails open and logs
-(`TokenBucketRateLimiterTest`). One tenant flooding does not affect another (`RateLimitIT`).
+(`TokenBucketRateLimiterTest`): a Redis outage should not take the API down, at the cost of no per-tenant limit
+until it is back. One tenant flooding does not affect another (`RateLimitIT`).
 
 ## Stripe webhooks
 
@@ -55,13 +56,46 @@ tolerance window. `StripeWebhookService` inserts the event id into `catalog.proc
 `on conflict do nothing` in the same transaction as the plan change, so a redelivered event is acknowledged and
 skipped. The tenant config cache is evicted after commit so the next request sees the new limits (`StripeWebhookIT`).
 
+## Why `set_config(..., false)` and not a transaction-local setting?
+
+`false` keeps `app.tenant_id` for the whole database session. With auto-commit every statement is its own
+transaction, so a transaction-local value would be gone right after the `select set_config(...)`. Because it lives
+for the session, `TenantAwareDataSource` resets it when the connection goes back to the pool and overwrites it on
+every checkout, so a pooled connection can't carry tenant A into tenant B's request
+(`TenantIsolationIT.connectionsAreUnboundWhenTheyGoBackToThePool`).
+
 ## Exports and the worker
 
-`POST /api/exports` records the job and sends the SQS message after commit (202). The worker binds the tenant from
-the message and runs the same unfiltered queries under RLS; the CSV goes to `tenants/{tenantId}/exports/...` in S3
-and is downloaded by presigned URL. A redelivered message for a finished job is a no-op (`ExportWorkerIT`, `ExportRedeliveryIT`).
+`POST /api/exports` records the job and sends the SQS message after commit (202). The message carries the tenant id
+(body and message attribute). The worker binds it with `TenantContext.runAs(...)` and runs the same unfiltered
+queries under RLS; the CSV goes to `tenants/{tenantId}/exports/...` in S3 and is downloaded by presigned URL
+(`ExportWorkerIT`, `ExportQueueIT`).
+
+## What if the same export message arrives twice?
+
+- Later (a worker crashed after uploading, before deleting the message): the job is `done`, the copy is a no-op
+  (`ExportRedeliveryIT`).
+- At the same time on two workers: `ExportRepository.lockById` is `SELECT ... FOR UPDATE`, so the second copy waits for
+  the first to commit, then sees `done`. The file is uploaded once (`ExportConcurrencyIT`).
+- The S3 key comes from the export id, so even a repeated upload overwrites the same file.
+
+## Two requests create the same invoice number at the same moment?
+
+The unique constraint `(tenant_id, number)` decides inside Postgres: the second `INSERT` waits for the first, then
+fails, and the API turns that into 409. One 201, one 409, no Java lock
+(`ApiIT.twoRequestsRacingForTheSameInvoiceNumberGiveOne201AndOne409`).
+
+## What happens when a dependency is down?
+
+- Redis: requests are allowed (limiter fails open) and the catalog reads Postgres.
+- Postgres: 503 `store_unavailable` with `Retry-After`, not a 500 (`StoreUnavailableTest`).
+- SQS on `POST /api/exports`: 503 and the job is marked `failed`, never left `queued` forever (`ExportQueueIT`).
+- Worker crash: SQS redelivers after the visibility timeout; after 3 receives the job is `failed`, after 5 the
+  message goes to the DLQ with an alarm.
 
 ## What has not been done
 
-The AWS infrastructure (Terraform, EKS manifests, Argo CD) is written and validated in CI but has not been applied to
-a live account.
+- The AWS infrastructure (Terraform, EKS manifests, Argo CD) is written and validated in CI but has not been applied
+  to a live account.
+- No tenant admin API, no invoice update/delete, no paging, no `Idempotency-Key` header, Stripe events applied in
+  arrival order. The full list is in section 8 of the README.
