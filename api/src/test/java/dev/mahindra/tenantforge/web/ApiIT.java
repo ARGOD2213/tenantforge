@@ -11,8 +11,13 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -59,6 +64,33 @@ class ApiIT extends IntegrationTest {
         mvc.perform(post("/api/invoices").with(user(ACME, "tenant_member")).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"number\":\"SAME-1\",\"customer\":\"x\",\"amountCents\":1}"))
                 .andExpect(status().isConflict());
+    }
+
+    @Test
+    void twoRequestsRacingForTheSameInvoiceNumberGiveOne201AndOne409() throws Exception {
+        String body = "{\"number\":\"RACE-1\",\"customer\":\"x\",\"amountCents\":1}";
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        List<Future<Integer>> answers = new ArrayList<>();
+        try {
+            for (int i = 0; i < 2; i++) {
+                answers.add(pool.submit(() -> {
+                    start.await();
+                    return mvc.perform(post("/api/invoices").with(user(ZENITH, "tenant_member"))
+                                    .contentType(MediaType.APPLICATION_JSON).content(body))
+                            .andReturn().getResponse().getStatus();
+                }));
+            }
+            start.countDown();
+            List<Integer> statuses = new ArrayList<>();
+            for (Future<Integer> answer : answers) {
+                statuses.add(answer.get());
+            }
+            // the unique (tenant_id, number) constraint decides: the second INSERT waits for the first and then fails
+            assertThat(statuses).containsExactlyInAnyOrder(201, 409);
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test
