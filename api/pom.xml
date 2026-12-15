@@ -20,6 +20,8 @@
   <properties>
     <java.version>21</java.version>
     <aws.sdk.version>2.29.0</aws.sdk.version>
+    <!-- 1.21.4+ negotiates a Docker API version accepted by Docker Engine 29 -->
+    <testcontainers.version>1.21.4</testcontainers.version>
   </properties>
 
   <dependencyManagement>
