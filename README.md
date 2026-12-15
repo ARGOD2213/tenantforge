@@ -50,7 +50,7 @@ The four promises the code is built around:
 | Frontend | Next.js 16 + NextAuth | tenant dashboard (`web/`) |
 | Observability | Micrometer + Prometheus, OpenTelemetry tracing, Grafana | per-tenant metrics, logs and traces |
 | Platform | Docker Compose (local), EKS + Kustomize + Argo CD, Terraform | running it |
-| Tests | JUnit 5, Testcontainers (Postgres, Redis, LocalStack, Keycloak), Mockito, AssertJ, MockMvc | 13 unit + 46 integration tests |
+| Tests | JUnit 5, Testcontainers (Postgres, Redis, LocalStack, Keycloak), Mockito, AssertJ, MockMvc | 14 unit + 46 integration tests |
 
 ## 2. Architecture
 
@@ -651,7 +651,7 @@ pods may serve the old plan for up to 30 s (their memory copy).
 |---|---|---|
 | Redis | nothing: requests allowed, catalog read from Postgres | limiter fails open; catalog treats Redis errors as a miss |
 | Pooled Postgres | 503 `store_unavailable` + `Retry-After: 2`, after Hikari's connection timeout (30 s by default) | `ApiErrors.storeUnavailable()`; in filters `Problems.storeUnavailable()` (`StoreUnavailableTest`) |
-| One silo database | only that tenant gets 503; others unaffected. If it is already down when the tenant is first served, the pool and migration can't be created and that request is a 500 | separate Hikari pool per silo |
+| One silo database | only that tenant gets 503; others unaffected, also when it is already down the first time the tenant is served (nothing is cached, the next request retries) | separate Hikari pool per silo (`SiloDataSourcesTest`) |
 | SQS on `POST /api/exports` | 503, job marked `failed` | `ExportController.request()` + `ExportQueue.sendAfterCommit()` (`ExportQueueIT`) |
 | SQS while the worker polls | worker logs and retries every 2 s | `SqsExportWorker.loop()` |
 | Worker crashes mid-export | nothing lost: message reappears after the visibility timeout | delete only after success |
@@ -710,7 +710,7 @@ docker compose -f deploy/docker-compose.yml --profile full up --build
 With a Stripe account, `stripe listen --forward-to localhost:8081/webhooks/stripe` forwards real test events
 (set `STRIPE_WEBHOOK_SECRET` to the secret it prints).
 
-**Tests:** `cd api && mvn verify` runs 13 unit tests (`*Test`, Surefire) and 46 integration tests (`*IT`, Failsafe)
+**Tests:** `cd api && mvn verify` runs 14 unit tests (`*Test`, Surefire) and 46 integration tests (`*IT`, Failsafe)
 against real Postgres 16, Redis 7, LocalStack and Keycloak containers started by Testcontainers. CI also boots the
 whole stack with Docker Compose and runs `scripts/demo.sh`, builds the Next.js app, validates the Kubernetes manifests
 (kubeconform) and the Terraform (`terraform validate`), and publishes images to GHCR.
@@ -741,7 +741,7 @@ whole stack with Docker Compose and runs `scripts/demo.sh`, builds the Next.js a
 | A flooding tenant gets 429 + Retry-After, others don't | `RateLimitIT` |
 | Redis down → limiter fails open; Retry-After never 0; buckets keyed per tenant | `TokenBucketRateLimiterTest` |
 | Rate-limit headers on every response | `ApiIT.responsesCarryRateLimitHeaders` |
-| Postgres down → 503 + Retry-After, not 500 | `StoreUnavailableTest` |
+| Postgres down → 503 + Retry-After, not 500; a silo unreachable on first use is a resource failure too | `StoreUnavailableTest`, `SiloDataSourcesTest` |
 | User-typed CSV cells can't run as spreadsheet formulas (`=`, `+`, `-`, `@` prefixed with `'`) | `CsvCellTest` |
 | Stripe: upgrade changes limits, redelivery applied once, cancel drops to free, late older events skipped, forged/stale signatures rejected | `StripeWebhookIT`, `StripeSignatureVerifierTest` |
 | Real Keycloak tokens carry tenant and roles; tampered tokens rejected; bring-your-own IdP | `KeycloakRealmIT` |
@@ -769,8 +769,7 @@ whole stack with Docker Compose and runs `scripts/demo.sh`, builds the Next.js a
 - **Plan changes reach other pods within 30 s** (their in-memory catalog copy); if Redis was down when the change was
   evicted, the stale Redis copy can live up to 5 minutes.
 - **Silo pools are only closed at shutdown**, and moving a tenant's data between the pooled and a silo database is a
-  manual job (no tooling). A silo that is unreachable on first use gives a 500 (the migration can't run) rather than
-  a 503.
+  manual job (no tooling).
 - **The database trusts the application** to set `app.tenant_id` (see 6.1), and `TenantContext` is a `ThreadLocal`:
   new async code must wrap its work in `TenantContext.runAs(...)`, or it sees no rows (never the wrong rows).
 
