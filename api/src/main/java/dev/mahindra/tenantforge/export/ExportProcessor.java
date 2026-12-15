@@ -87,10 +87,17 @@ public class ExportProcessor {
         }
     }
 
-    private static String cell(String value) {
-        if (value.contains(",") || value.contains("\"") || value.contains("\n")) {
-            return "\"" + value.replace("\"", "\"\"") + "\"";
+    /** One CSV cell: quoted when needed, and never something a spreadsheet would run as a formula. */
+    static String cell(String value) {
+        // Invoice numbers and customer names are typed by users. A cell starting with = + - @ (or a tab / carriage
+        // return) is treated as a formula by Excel and Sheets, so prefix it with ' to keep it plain text.
+        String text = value;
+        if (!text.isEmpty() && "=+-@\t\r".indexOf(text.charAt(0)) >= 0) {
+            text = "'" + text;
         }
-        return value;
+        if (text.contains(",") || text.contains("\"") || text.contains("\n") || text.contains("\r")) {
+            return "\"" + text.replace("\"", "\"\"") + "\"";
+        }
+        return text;
     }
 }
