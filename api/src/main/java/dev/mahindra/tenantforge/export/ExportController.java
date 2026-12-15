@@ -38,12 +38,15 @@ class ExportController {
     private final ExportQueue queue;
     private final TenantCatalog catalog;
     private final TenantFileStorage storage;
+    private final ExportProcessor processor;
 
-    ExportController(ExportRepository exports, ExportQueue queue, TenantCatalog catalog, TenantFileStorage storage) {
+    ExportController(ExportRepository exports, ExportQueue queue, TenantCatalog catalog, TenantFileStorage storage,
+            ExportProcessor processor) {
         this.exports = exports;
         this.queue = queue;
         this.catalog = catalog;
         this.storage = storage;
+        this.processor = processor;
     }
 
     @PostMapping
@@ -56,9 +59,15 @@ class ExportController {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Exports are not included in the '" + plan.code() + "' plan");
         }
         ExportJob job = exports.save(new ExportJob("invoices_csv", jwt.getSubject()));
-        // the SQS message is sent only AFTER this transaction commits, so the worker never receives an id whose row
-        // doesn't exist yet; the message carries the tenant id so the worker can bind the same tenant
-        queue.sendAfterCommit(new ExportQueue.ExportMessage(job.getId(), tenant.id(), job.getKind()));
+        // The SQS message is sent only AFTER this transaction commits, so the worker never receives an id whose row
+        // doesn't exist yet. The message carries the tenant id so the worker can bind the same tenant.
+        ExportQueue.ExportMessage message = new ExportQueue.ExportMessage(job.getId(), tenant.id(), job.getKind());
+        queue.sendAfterCommit(message, () -> {
+            // SQS is down: the row is committed but no worker will ever see it. Mark it failed so it doesn't sit in
+            // "queued" forever, and tell the caller to ask again.
+            processor.markFailed(job.getId(), "Could not queue the export; request it again");
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "The export queue is unavailable, try again shortly");
+        });
         return ResponseEntity.accepted().location(URI.create("/api/exports/" + job.getId())).body(view(job));
     }
 

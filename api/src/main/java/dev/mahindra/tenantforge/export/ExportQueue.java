@@ -3,6 +3,8 @@ package dev.mahindra.tenantforge.export;
 import java.util.Map;
 import java.util.UUID;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -12,6 +14,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import dev.mahindra.tenantforge.TenantForgeProperties;
 
+import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.MessageAttributeValue;
 import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
@@ -23,6 +26,8 @@ import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
 @Component
 public class ExportQueue {
 
+    private static final Logger log = LoggerFactory.getLogger(ExportQueue.class);
+
     private final SqsClient sqs;
     private final ObjectMapper json;
     private final String queueUrl;
@@ -33,16 +38,29 @@ public class ExportQueue {
         this.queueUrl = props.aws().exportQueueUrl();
     }
 
-    public void sendAfterCommit(ExportMessage message) {
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    send(message);
-                }
-            });
-        } else {
+    /**
+     * Sends {@code message} once the current transaction has committed. If SQS refuses it, {@code onSendFailure} runs
+     * instead: the job row is committed by then, so the caller decides what happens to it.
+     */
+    public void sendAfterCommit(ExportMessage message, Runnable onSendFailure) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            sendOrReport(message, onSendFailure);
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                sendOrReport(message, onSendFailure);
+            }
+        });
+    }
+
+    private void sendOrReport(ExportMessage message, Runnable onSendFailure) {
+        try {
             send(message);
+        } catch (SdkException e) {
+            log.error("Could not queue export {} for tenant {}: {}", message.exportId(), message.tenantId(), e.getMessage());
+            onSendFailure.run();
         }
     }
 
