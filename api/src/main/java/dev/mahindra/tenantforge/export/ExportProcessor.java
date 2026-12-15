@@ -35,7 +35,9 @@ public class ExportProcessor {
 
     @Transactional
     public void run(UUID exportId) {
-        ExportJob job = exports.findById(exportId)
+        // Row lock for the whole export: SQS can deliver the same message twice, even to two workers at once. The
+        // second copy blocks here until the first commits, then sees "done" and does nothing.
+        ExportJob job = exports.lockById(exportId)
                 .orElseThrow(() -> new IllegalStateException("Export " + exportId + " is not visible to this tenant"));
         if ("done".equals(job.getStatus())) {
             return; // SQS is at-least-once: a redelivered message is a no-op
