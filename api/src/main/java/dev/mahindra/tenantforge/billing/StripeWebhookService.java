@@ -1,5 +1,8 @@
 package dev.mahindra.tenantforge.billing;
 
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -45,6 +48,7 @@ public class StripeWebhookService {
     public Outcome handle(JsonNode event) {
         String eventId = event.path("id").asText();
         String type = event.path("type").asText();
+        OffsetDateTime createdAt = createdAt(event);
         // The event id insert and the plan change commit together: if applying fails, the id rolls back too and
         // Stripe's retry is processed normally. ON CONFLICT DO NOTHING makes a duplicate delivery insert 0 rows.
         Outcome outcome = catalogTx.execute(tx -> {
@@ -56,8 +60,8 @@ public class StripeWebhookService {
             }
             return switch (type) {
                 case "customer.subscription.created", "customer.subscription.updated" ->
-                        applySubscription(event.path("data").path("object"), false);
-                case "customer.subscription.deleted" -> applySubscription(event.path("data").path("object"), true);
+                        applySubscription(event.path("data").path("object"), false, createdAt);
+                case "customer.subscription.deleted" -> applySubscription(event.path("data").path("object"), true, createdAt);
                 default -> Outcome.ignored();
             };
         });
@@ -68,7 +72,7 @@ public class StripeWebhookService {
         return outcome;
     }
 
-    private Outcome applySubscription(JsonNode subscription, boolean deleted) {
+    private Outcome applySubscription(JsonNode subscription, boolean deleted, OffsetDateTime createdAt) {
         String customer = text(subscription.path("customer"));
         Optional<UUID> tenantId = findTenant(subscription, customer);
         if (tenantId.isEmpty()) {
@@ -88,7 +92,12 @@ public class StripeWebhookService {
                 return Outcome.ignored();
             }
         }
-        catalog.updatePlan(tenantId.get(), plan, customer);
+        int updated = catalog.updatePlan(tenantId.get(), plan, customer, createdAt);
+        if (updated == 0) {
+            // a newer event for this tenant was applied already (Stripe doesn't guarantee order): keep that one
+            log.info("Stripe event for tenant {} is older than the last one applied; skipping", tenantId.get());
+            return Outcome.stale();
+        }
         return new Outcome("processed", tenantId.get(), plan);
     }
 
@@ -106,6 +115,15 @@ public class StripeWebhookService {
             return Optional.empty();
         }
         return Optional.of(byCustomer.get().id());
+    }
+
+    /** The event's "created" time (unix seconds), or null when the event has none. */
+    private static OffsetDateTime createdAt(JsonNode event) {
+        JsonNode created = event.path("created");
+        if (!created.canConvertToLong()) {
+            return null;
+        }
+        return OffsetDateTime.ofInstant(Instant.ofEpochSecond(created.asLong()), ZoneOffset.UTC);
     }
 
     private static String text(JsonNode node) {
@@ -129,6 +147,10 @@ public class StripeWebhookService {
     public record Outcome(String status, UUID tenantId, String plan) {
         static Outcome duplicate() {
             return new Outcome("duplicate", null, null);
+        }
+
+        static Outcome stale() {
+            return new Outcome("stale", null, null);
         }
 
         static Outcome ignored() {

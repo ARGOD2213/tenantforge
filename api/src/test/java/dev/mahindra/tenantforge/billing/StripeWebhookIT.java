@@ -69,6 +69,29 @@ class StripeWebhookIT extends IntegrationTest {
     }
 
     @Test
+    void anOlderEventArrivingAfterANewerOneDoesNotUndoIt() throws Exception {
+        long upgradedAt = Instant.now().getEpochSecond();
+        long olderCancelAt = upgradedAt - 600;
+        deliver(withCreated(subscriptionEvent("evt_" + UUID.randomUUID(), "customer.subscription.updated", ZENITH, "active",
+                "enterprise_monthly"), upgradedAt))
+                .andExpect(jsonPath("$.status").value("processed"));
+
+        // Stripe does not guarantee delivery order: this cancellation happened before the upgrade
+        deliver(withCreated(subscriptionEvent("evt_" + UUID.randomUUID(), "customer.subscription.deleted", ZENITH, "canceled",
+                "pro_monthly"), olderCancelAt))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("stale"));
+
+        assertThat(catalog.find(ZENITH).orElseThrow().plan()).isEqualTo("enterprise");
+
+        // a newer event still applies
+        deliver(withCreated(subscriptionEvent("evt_" + UUID.randomUUID(), "customer.subscription.updated", ZENITH, "active",
+                "pro_monthly"), upgradedAt + 60))
+                .andExpect(jsonPath("$.status").value("processed"));
+        assertThat(catalog.find(ZENITH).orElseThrow().plan()).isEqualTo("pro");
+    }
+
+    @Test
     void forgedOrStaleSignaturesAreRejected() throws Exception {
         String event = subscriptionEvent("evt_" + UUID.randomUUID(), "customer.subscription.updated", ACME, "active", "enterprise_monthly");
         long now = Instant.now().getEpochSecond();
@@ -93,6 +116,11 @@ class StripeWebhookIT extends IntegrationTest {
             request.header("Stripe-Signature", signature);
         }
         return mvc.perform(request);
+    }
+
+    /** Adds Stripe's "created" (unix seconds) to an event. */
+    static String withCreated(String event, long createdEpochSeconds) {
+        return event.replaceFirst("\\{\"id\"", "{\"created\":" + createdEpochSeconds + ",\"id\"");
     }
 
     static String subscriptionEvent(String id, String type, UUID tenant, String status, String lookupKey) {

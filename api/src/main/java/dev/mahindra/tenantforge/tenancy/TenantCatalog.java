@@ -4,6 +4,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -107,11 +108,20 @@ public class TenantCatalog {
     }
 
     /** Called inside the webhook transaction; the caller evicts after commit. */
-    public int updatePlan(UUID tenantId, String plan, String stripeCustomerId) {
+    /**
+     * Applies a plan from a Stripe event. {@code eventCreatedAt} is the event's own "created" time (null if unknown):
+     * the row is only updated when no newer event has been applied already, so a late, older event changes nothing.
+     *
+     * @return 1 if the plan was applied, 0 if the tenant is missing or a newer event was applied before
+     */
+    public int updatePlan(UUID tenantId, String plan, String stripeCustomerId, OffsetDateTime eventCreatedAt) {
         return jdbc.update("""
                 update catalog.tenants
-                   set plan = ?, stripe_customer_id = coalesce(?, stripe_customer_id), updated_at = now()
-                 where id = ?""", plan, stripeCustomerId, tenantId);
+                   set plan = ?, stripe_customer_id = coalesce(?, stripe_customer_id),
+                       billing_event_at = coalesce(?, billing_event_at), updated_at = now()
+                 where id = ?
+                   and (cast(? as timestamptz) is null or billing_event_at is null or billing_event_at <= ?)""",
+                plan, stripeCustomerId, eventCreatedAt, tenantId, eventCreatedAt, eventCreatedAt);
     }
 
     /** Inserts or updates a tenant (onboarding, demo data, tests). */
