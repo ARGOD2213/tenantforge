@@ -55,6 +55,8 @@ until it is back. One tenant flooding does not affect another (`RateLimitIT`).
 tolerance window. `StripeWebhookService` inserts the event id into `catalog.processed_stripe_events` with
 `on conflict do nothing` in the same transaction as the plan change, so a redelivered event is acknowledged and
 skipped. The tenant config cache is evicted after commit so the next request sees the new limits (`StripeWebhookIT`).
+Stripe doesn't guarantee order, so the `UPDATE` only applies an event whose `created` time is not older than
+`catalog.tenants.billing_event_at`; a late, older event answers `stale` and changes nothing.
 
 ## Why `set_config(..., false)` and not a transaction-local setting?
 
@@ -97,5 +99,4 @@ fails, and the API turns that into 409. One 201, one 409, no Java lock
 
 - The AWS infrastructure (Terraform, EKS manifests, Argo CD) is written and validated in CI but has not been applied
   to a live account.
-- No tenant admin API, no invoice update/delete, no paging, no `Idempotency-Key` header, Stripe events applied in
-  arrival order. The full list is in section 8 of the README.
+- No tenant admin API, no invoice update/delete, no paging, no `Idempotency-Key` header. The full list is in section 8 of the README.

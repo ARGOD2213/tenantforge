@@ -50,7 +50,7 @@ The four promises the code is built around:
 | Frontend | Next.js 16 + NextAuth | tenant dashboard (`web/`) |
 | Observability | Micrometer + Prometheus, OpenTelemetry tracing, Grafana | per-tenant metrics, logs and traces |
 | Platform | Docker Compose (local), EKS + Kustomize + Argo CD, Terraform | running it |
-| Tests | JUnit 5, Testcontainers (Postgres, Redis, LocalStack, Keycloak), Mockito, AssertJ, MockMvc | 13 unit + 45 integration tests |
+| Tests | JUnit 5, Testcontainers (Postgres, Redis, LocalStack, Keycloak), Mockito, AssertJ, MockMvc | 13 unit + 46 integration tests |
 
 ## 2. Architecture
 
@@ -153,7 +153,7 @@ api/                                   Spring Boot API and worker (one image, tw
     demo/      DemoData                demo tenants and invoices (dev profile)
   src/main/resources/
     application.yml, application-dev.yml, application-worker.yml
-    db/catalog/V1__catalog.sql         plans, tenants, processed_stripe_events
+    db/catalog/V1, V2                  plans, tenants, processed_stripe_events; billing_event_at
     db/tenant/V1..V3                   invoices, exports, RLS policies, expand/contract example
     scripts/token_bucket.lua           the rate-limit algorithm
   src/test/java/…                      unit tests (*Test) and Testcontainers integration tests (*IT)
@@ -199,6 +199,7 @@ Seeded by the migration: free 5/s burst 10 no exports; pro 50/s burst 100; enter
 | `db_host`, `db_port`, `db_name` | silo only | `CHECK (tier = 'POOLED' or db_name is not null)`; null host = same server as the pooled DB |
 | `stripe_customer_id` | text, **UNIQUE** | one Stripe customer maps to at most one tenant |
 | `status` | `active` or `suspended` | suspended tenants get 403 |
+| `billing_event_at` | timestamptz | `created` time of the last Stripe event applied (V2); an older event arriving later is skipped |
 | `created_at`, `updated_at` | timestamptz | |
 
 ### catalog.processed_stripe_events
@@ -491,7 +492,7 @@ is real.
 - **Role:** Stripe. Public URL, no JWT; authenticity comes from the `Stripe-Signature` header.
 - **Request:** a Stripe event, e.g. `customer.subscription.updated` whose `data.object` has `customer`, `status`,
   `metadata.tenant_id` and `items.data[0].price.lookup_key`.
-- **Response:** 200 `{"status":"processed"}`, `{"status":"duplicate"}` or `{"status":"ignored"}`; 400
+- **Response:** 200 `{"status":"processed"}`, `"duplicate"`, `"stale"` or `"ignored"`; 400
   `invalid_signature` / `invalid_json`; 503 if Postgres is down (Stripe retries).
 - **Flow:** `StripeWebhookController.receive()` → `StripeSignatureVerifier.verify()` → `StripeWebhookService.handle()`
   → `catalog.processed_stripe_events` + `TenantCatalog.updatePlan()` (`UPDATE catalog.tenants`) → `TenantCatalog.evict()`
@@ -506,7 +507,9 @@ is real.
         `metadata.tenant_id`, else by `stripe_customer_id`. Deleted, or a status other than active/trialing/past_due
         → plan `free`; otherwise map the price `lookup_key` through `tenantforge.stripe.price-plans`
         (`pro_monthly` → pro). Unknown lookup key or tenant → `ignored`.
-     3. `update catalog.tenants set plan = ?, stripe_customer_id = coalesce(?, stripe_customer_id) …`.
+     3. `TenantCatalog.updatePlan()`: `update catalog.tenants set plan = ?, … billing_event_at = <event created>
+        where id = ? and (billing_event_at is null or billing_event_at <= <event created>)`. 0 rows → a newer event
+        was applied already → `stale`, nothing changes.
      4. Other event types → `ignored` (still recorded, so a resend is a duplicate).
   3. After commit, `TenantCatalog.evict(tenantId)` drops the cached copies so the next request sees the new limits.
 - **Interview angles:**
@@ -517,10 +520,13 @@ is real.
   - *Security:* the endpoint is public, so the signature is the authentication. It is checked before the JSON is
     even parsed, and a bad one gets a plain 400. Stripe retries any non-2xx answer, so a wrong secret shows up as
     failing deliveries in the Stripe dashboard rather than silently dropped events.
-  - *Ordering:* Stripe can deliver events out of order; this code applies the subscription state in each event as
-    it arrives (see section 8).
+  - *Ordering:* Stripe doesn't guarantee delivery order. Each event's `created` time is compared with
+    `catalog.tenants.billing_event_at` inside the same `UPDATE`, so a late cancellation from before an upgrade can't
+    undo the upgrade (`StripeWebhookIT.anOlderEventArrivingAfterANewerOneDoesNotUndoIt`). Events in the same second
+    apply in arrival order.
 - **Tests:** `StripeWebhookIT.anUpgradeChangesThePlanLimitsAndEntitlements`, `.aRedeliveredEventIsAcknowledgedButAppliedOnce`,
-  `.aCancelledSubscriptionDropsTheTenantToFree`, `.forgedOrStaleSignaturesAreRejected`; `StripeSignatureVerifierTest`.
+  `.aCancelledSubscriptionDropsTheTenantToFree`, `.anOlderEventArrivingAfterANewerOneDoesNotUndoIt`,
+  `.forgedOrStaleSignaturesAreRejected`; `StripeSignatureVerifierTest`.
 
 ### 5.8 `POST /dev/token?tenant=zenith&role=tenant_admin` (dev profile only)
 
@@ -594,6 +600,7 @@ the right tenant. SQL injection could change it; that's why all SQL is JPA or pa
 | Export message delivered again later | status `done` → no-op | `ExportRedeliveryIT` |
 | Export message delivered twice at the same time | `SELECT … FOR UPDATE` on the job row, then the `done` check | `ExportConcurrencyIT` |
 | Stripe event redelivered | `processed_stripe_events` primary key, inserted in the same transaction as the plan change | `StripeWebhookIT.aRedeliveredEventIsAcknowledgedButAppliedOnce` |
+| Stripe events out of order | `billing_event_at` compared in the `UPDATE` | `StripeWebhookIT.anOlderEventArrivingAfterANewerOneDoesNotUndoIt` |
 | Two requests creating the same silo pool | `ConcurrentHashMap.computeIfAbsent` in `SiloDataSources` | (by construction) |
 
 `POST /api/exports` itself is not idempotent: two clicks make two export jobs (cheap and harmless, each gets its own
@@ -703,7 +710,7 @@ docker compose -f deploy/docker-compose.yml --profile full up --build
 With a Stripe account, `stripe listen --forward-to localhost:8081/webhooks/stripe` forwards real test events
 (set `STRIPE_WEBHOOK_SECRET` to the secret it prints).
 
-**Tests:** `cd api && mvn verify` runs 13 unit tests (`*Test`, Surefire) and 45 integration tests (`*IT`, Failsafe)
+**Tests:** `cd api && mvn verify` runs 13 unit tests (`*Test`, Surefire) and 46 integration tests (`*IT`, Failsafe)
 against real Postgres 16, Redis 7, LocalStack and Keycloak containers started by Testcontainers. CI also boots the
 whole stack with Docker Compose and runs `scripts/demo.sh`, builds the Next.js app, validates the Kubernetes manifests
 (kubeconform) and the Terraform (`terraform validate`), and publishes images to GHCR.
@@ -736,7 +743,7 @@ whole stack with Docker Compose and runs `scripts/demo.sh`, builds the Next.js a
 | Rate-limit headers on every response | `ApiIT.responsesCarryRateLimitHeaders` |
 | Postgres down → 503 + Retry-After, not 500 | `StoreUnavailableTest` |
 | User-typed CSV cells can't run as spreadsheet formulas (`=`, `+`, `-`, `@` prefixed with `'`) | `CsvCellTest` |
-| Stripe: upgrade changes limits, redelivery applied once, cancel drops to free, forged/stale signatures rejected | `StripeWebhookIT`, `StripeSignatureVerifierTest` |
+| Stripe: upgrade changes limits, redelivery applied once, cancel drops to free, late older events skipped, forged/stale signatures rejected | `StripeWebhookIT`, `StripeSignatureVerifierTest` |
 | Real Keycloak tokens carry tenant and roles; tampered tokens rejected; bring-your-own IdP | `KeycloakRealmIT` |
 | Pooled and silo databases run the same migrations; the expand step keeps old writers working | `MigrationsIT` |
 | Request metrics are tagged with the tenant | `ApiIT.requestMetricsAreTaggedWithTheTenant` |
@@ -752,8 +759,6 @@ whole stack with Docker Compose and runs `scripts/demo.sh`, builds the Next.js a
   "latest 100" / "latest 20" with no paging.
 - **No `Idempotency-Key` header.** Invoice creation is protected by the unique number; `POST /api/exports` twice makes
   two jobs.
-- **Stripe event ordering.** Events are applied in arrival order; an older `subscription.updated` arriving after a
-  newer one would win. A fix would compare the event's `created` time with the last applied one per tenant.
 - **Exports are built in memory** (one `StringBuilder`), fine for thousands of invoices, not for millions; a big
   tenant would need a streamed multipart upload. The `running` status is set in the same transaction as `done`, so readers only see
   `queued` → `done`.
