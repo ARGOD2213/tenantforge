@@ -48,6 +48,12 @@ public class SqsExportWorker implements SmartLifecycle {
         this.processor = processor;
         this.queueUrl = props.aws().exportQueueUrl();
         this.maxReceives = props.worker().maxReceives();
+        // The queue URL is the one setting a worker cannot run without. Without this check a worker started with
+        // EXPORT_QUEUE_URL unset kept running, logged a polling warning every 2 seconds and never built an export.
+        if (queueUrl == null || queueUrl.isBlank()) {
+            throw new IllegalStateException(
+                    "tenantforge.aws.export-queue-url (EXPORT_QUEUE_URL) must be set when the export worker is enabled");
+        }
     }
 
     @Override
