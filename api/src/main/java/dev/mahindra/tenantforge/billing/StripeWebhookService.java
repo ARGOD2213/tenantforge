@@ -105,7 +105,12 @@ public class StripeWebhookService {
     private Optional<UUID> findTenant(JsonNode subscription, String customer) {
         Optional<UUID> fromMetadata = parseUuid(text(subscription.path("metadata").path("tenant_id")));
         if (fromMetadata.isPresent()) {
-            return fromMetadata;
+            // The id must name a real tenant: an unknown id is "ignored", not reported as "stale" by the UPDATE below.
+            Optional<Tenant> byId = catalog.find(fromMetadata.get());
+            if (byId.isEmpty()) {
+                return Optional.empty();
+            }
+            return Optional.of(byId.get().id());
         }
         if (customer == null) {
             return Optional.empty();

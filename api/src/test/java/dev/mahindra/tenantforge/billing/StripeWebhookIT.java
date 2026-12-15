@@ -92,6 +92,14 @@ class StripeWebhookIT extends IntegrationTest {
     }
 
     @Test
+    void anEventForAnUnknownTenantIsIgnored() throws Exception {
+        String event = subscriptionEvent("evt_" + UUID.randomUUID(), "customer.subscription.updated", UUID.randomUUID(),
+                "active", "pro_monthly");
+
+        deliver(event).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("ignored"));
+    }
+
+    @Test
     void forgedOrStaleSignaturesAreRejected() throws Exception {
         String event = subscriptionEvent("evt_" + UUID.randomUUID(), "customer.subscription.updated", ACME, "active", "enterprise_monthly");
         long now = Instant.now().getEpochSecond();
