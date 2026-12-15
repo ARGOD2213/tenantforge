@@ -776,6 +776,31 @@ whole stack with Docker Compose and runs `scripts/demo.sh`, builds the Next.js a
 - **The database trusts the application** to set `app.tenant_id` (see 6.1), and `TenantContext` is a `ThreadLocal`:
   new async code must wrap its work in `TenantContext.runAs(...)`, or it sees no rows (never the wrong rows).
 
+## Algorithms used
+
+Every row names the real class and method that runs it (grep the name to jump there). Java is under `api/src/main/java/dev/mahindra/tenantforge`.
+
+| Algorithm / technique | Where (class.method) | Why this one | Alternatives, best to worst for this case | Complexity |
+|---|---|---|---|---|
+| Token bucket rate limit per tenant, refill + spend in one Redis Lua script; plan decides capacity | `TokenBucketRateLimiter.tryAcquire` running `resources/scripts/token_bucket.lua`, called by `TenantRateLimitFilter` | Bursts allowed up to the plan size, smooth average; atomic across all pods | Token bucket in Lua > sliding window log (exact, more memory per tenant) > fixed window (edge bursts) > per-pod limit (limit x pods) | O(1) per request |
+| Fail open when Redis is down | `TokenBucketRateLimiter.tryAcquire` (catch, log, allow) | A cache outage should not take the whole API down | Fail open (availability) > fail closed (safer, full outage) | O(1) |
+| Tenant isolation by Postgres Row-Level Security, tenant id set per connection (`set_config('app.tenant_id', ...)`) | `TenantAwareDataSource.bind` / `TenantAwareDataSource.setTenant`, policies in `db/tenant/V1__invoices_and_exports.sql`; tenant from `TenantResolutionFilter` into `TenantContext` (`ThreadLocal`) | The DB itself hides other tenants' rows, so a missing `WHERE tenant_id` cannot leak data | RLS > `WHERE tenant_id = ?` in every query (one forgotten filter = leak) > schema per tenant (many schemas to migrate) | O(1) per connection |
+| Routing: pooled DB vs silo DB per tenant (pool created once per silo) | `TenantRoutingDataSource.getConnection`, `SiloDataSources.forTenant` (`ConcurrentHashMap.computeIfAbsent`) | Big tenants get their own database; `computeIfAbsent` makes sure two first requests build one pool | Hybrid pool/silo > all pooled (noisy neighbours) > all silo (costly at many tenants) | O(1) lookup |
+| Two-level cache-aside for tenant lookups: pod memory with TTL -> Redis with TTL -> Postgres; explicit evict on change | `TenantCatalog.find`, `TenantCatalog.fromRedis`, `TenantCatalog.fromDatabase`, `TenantCatalog.evict` | Every request needs the tenant; memory hit avoids a network hop, Redis shares across pods | Memory + Redis > Redis only (hop per request) > DB every request (load) | O(1) hit |
+| Webhook signature: HMAC-SHA256 over `timestamp.payload`, constant-time compare, timestamp tolerance window | `StripeSignatureVerifier.verify`, `StripeSignatureVerifier.sign` (`MessageDigest.isEqual`, `tolerance`) | Proves Stripe sent it; tolerance blocks replay of an old captured request | HMAC + tolerance (Stripe's scheme) > HMAC only (replayable) > IP allow-list (brittle) | O(payload size) |
+| Idempotent webhook: `insert into processed_stripe_events ... on conflict (event_id) do nothing` | `StripeWebhookService.handle` | Stripe retries deliveries; a duplicate inserts 0 rows and is skipped, atomically | Unique event id + ON CONFLICT > select-then-insert (race) > none (plan applied twice) | O(log n) |
+| Out-of-order event guard (only apply if event is newer than `billing_event_at`) | `TenantCatalog.updatePlan` from `StripeWebhookService.applySubscription` | Stripe does not guarantee order; an older event cannot overwrite a newer plan | Compare event time in the UPDATE > apply in arrival order (stale wins) | O(1) |
+| Upsert / insert-if-absent with ON CONFLICT | `TenantCatalog.upsert`, `TenantCatalog.insertIfAbsent` | One statement, no race between check and insert | ON CONFLICT > check-then-insert (race) | O(log n) |
+| Send to queue only after the DB commit | `ExportQueue.sendAfterCommit` (`afterCommit` hook), `ExportQueue.sendOrReport` | The worker never gets a message for a row that rolled back | After-commit send (simple) > transactional outbox (no lost message if the pod dies right after commit) > send inside the transaction (ghost messages) | O(1) |
+| SQS worker: at-least-once, delete on success, retry by visibility timeout, give up after `maxReceives` | `SqsExportWorker.loop`, `SqsExportWorker.delete`, `ExportProcessor.markFailed` | Crash-safe, with a hard stop for jobs that keep failing | Receive-count cap > retry forever (poison loops) > delete on receive (lost jobs) | O(1) per message |
+| Pessimistic lock on the export row before processing | `ExportRepository.lockById` (`PESSIMISTIC_WRITE`) in `ExportProcessor.run` | A redelivered message cannot build the same export twice at the same time | Row lock > optimistic `@Version` (needs retry) > none (double work) | O(1) |
+| Streaming export (JPA `Stream`, CSV row by row) | `InvoiceRepository.streamAllByOrderByIssuedOnAscNumberAsc` in `ExportProcessor.run`, `ExportProcessor.csvLine` | Memory stays flat whatever the invoice count | Stream > load whole list (OOM on big tenants) > offset pages (slower, can skip rows if data changes) | O(n) time, O(1) memory |
+| Short-lived presigned S3 URLs | `TenantFileStorage.downloadUrl` (`presignGetObject`, `presignTtl`) | Client downloads straight from S3; link expires | Presigned URL > stream file through the API (load on pods) > public bucket (leak) | O(1) |
+| HMAC-signed dev JWTs (HS256); production uses issuer JWKS | `DevTokenController` (`NimbusJwtEncoder`), `SecurityConfig` | Local testing without Keycloak; real tokens verified by public key | JWKS (RS256) in prod > shared HMAC secret (fine for dev only) | O(token size) |
+| Top-N lists (`findTop20ByOrderByCreatedAtDesc`, `findTop100...`) | `ExportRepository`, `InvoiceRepository` | Bounded result for dashboards, no paging state | Top-N > offset paging (page numbers) > keyset (best for deep scroll) | O(N) with an index on created_at |
+
+Concepts explained in depth: ARGOD2213/system-design (private), docs/03-rate-limiting.md, docs/05-resilience.md, docs/06-caching.md, docs/12-concurrency-and-locking.md, docs/13-idempotency.md, docs/15-messaging-and-queues.md
+
 ## 9. Deploy to AWS
 
 Infrastructure is Terraform in [`infra/terraform`](infra/terraform); workloads are Kustomize in [`k8s`](k8s),
