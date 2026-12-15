@@ -16,9 +16,9 @@ Every row below is code in this repo plus a test that runs on every push.
 
 | Guarantee | How | Proven by |
 |---|---|---|
-| **Tenants can't see each other's data, even if a query forgets a filter** | Postgres Row-Level Security: `ENABLE` + `FORCE`, one policy on `app.tenant_id`; the runtime role `tf_app` is not the owner and has `NOBYPASSRLS`; the tenant is bound on every connection checkout and cleared on return ([ADR 0001](docs/adr/0001-rls-tenant-isolation.md)) | `TenantIsolationIT` (7 tests), `ApiIT`, `scripts/demo.sh` |
+| **Tenants can't see each other's data, even if a query forgets a filter** | Postgres Row-Level Security: `ENABLE` + `FORCE`, one policy on `app.tenant_id`; the runtime role `tf_app` is not the owner and has `NOBYPASSRLS`; the tenant is bound on every connection checkout and cleared on return ([ADR 0001](docs/adr/0001-rls-tenant-isolation.md)) | `TenantIsolationIT` (7 tests), `CrossTenantAccessIT` (10: writes, worker, HTTP, concurrency, schema guard), `ApiIT`, `scripts/demo.sh` |
 | **Pool first, silo on demand** | Small tenants share the pooled database; enterprise tenants get their own, routed by a tenant catalog with the same code and schema ([ADR 0002](docs/adr/0002-pool-then-silo.md)) | `TenantIsolationIT.siloTenantRowsLiveInTheirOwnDatabase`, `MigrationsIT` |
-| **One tenant can't flood the API for everyone** | Per-tenant token buckets in Redis (atomic Lua, Redis clock), sized by plan; over the limit → `429` + `Retry-After` | `RateLimitIT`, `ApiIT`, `scripts/demo.sh` |
+| **One tenant can't flood the API for everyone** | Per-tenant token buckets in Redis (atomic Lua, Redis clock), sized by plan; over the limit → `429` + `Retry-After` | `RateLimitIT`, `TokenBucketRateLimiterTest`, `ApiIT`, `scripts/demo.sh` |
 | **Hot tenant config** | Catalog lookups cached in-process → Redis (`tf:{tenantId}:config`) → Postgres; evicted when billing changes the plan | `StripeWebhookIT.anUpgradeChangesThePlanLimitsAndEntitlements` |
 | **Enterprise SSO** | Keycloak issues JWTs with `tenant_id` and `roles`; tenants can bring their own OIDC or SAML IdP, whose users are mapped into their tenant group | `KeycloakRealmIT` (4 tests, real Keycloak 26) |
 | **Billing just works** | Stripe is the source of truth; signed webhooks (HMAC, replay window) are applied once, duplicates acknowledged and skipped ([ADR 0003](docs/adr/0003-stripe-source-of-truth.md)) | `StripeWebhookIT` (4), `StripeSignatureVerifierTest` (4) |
@@ -27,7 +27,7 @@ Every row below is code in this repo plus a test that runs on every push.
 | **Zero-downtime schema changes** | Expand/contract Flyway migrations run per database; indexes built `CONCURRENTLY` ([docs/migrations.md](docs/migrations.md)) | `MigrationsIT` |
 | **See one tenant's traffic** | `tenant` tag on request metrics, tenant in every log line (MDC) and trace span; Grafana dashboard per tenant | `ApiIT.requestMetricsAreTaggedWithTheTenant` |
 
-CI runs 34 tests against real Postgres, Redis, LocalStack and Keycloak containers, then boots the whole stack with
+CI runs 47 tests against real Postgres, Redis, LocalStack and Keycloak containers, then boots the whole stack with
 Docker Compose and runs [`scripts/demo.sh`](scripts/demo.sh) against it. It also builds the Next.js app, validates
 the Kubernetes manifests (kubeconform) and the Terraform (`terraform validate`), and publishes images to GHCR.
 
@@ -62,6 +62,28 @@ flowchart LR
 4. The repository runs `select … from app.invoices` with **no** tenant filter. The connection was routed to the
    pooled or silo database by the catalog and bound with `set_config('app.tenant_id', …)` on checkout; RLS returns
    only that tenant's rows.
+
+## Design decisions and trade-offs
+
+| Decision | Why | What it costs / what to watch |
+|---|---|---|
+| **Isolation in the database (RLS), not in repositories** | A forgotten `WHERE tenant_id = ?` is the classic multi-tenant leak. With `FORCE ROW LEVEL SECURITY` and a non-owner `NOBYPASSRLS` role, a query with no filter still returns one tenant's rows, and `WITH CHECK` rejects writes for another tenant. | The tenant is a session setting (`app.tenant_id`) that the runtime role can set, so the database trusts the application to set it. SQL injection could change it: all queries go through JPA or parameterised `JdbcTemplate`. |
+| **Bind on connection checkout, clear on return** | The bind happens in one place (`TenantAwareDataSource`), so no code path gets a connection without it, and a pooled connection never carries the previous tenant. Unbound means "no rows", not "all rows". | `TenantContext` is a `ThreadLocal`: async work must run inside `TenantContext.runAs(...)` (the SQS worker does this per message). |
+| **Pool first, silo on demand** | Most tenants are small and cheap to pool; an enterprise tenant can get its own database without code changes. RLS still applies inside a silo. | Silo databases are migrated on first use, one more database per enterprise tenant to operate. |
+| **Another tenant's row is a 404, not a 403** | A 403 would confirm that the id exists. | Support staff cannot tell "wrong tenant" from "deleted" in API responses; logs carry the tenant. |
+| **Rate limiter fails open** | A Redis outage should degrade throttling, not take the API down. | During an outage there is no per-tenant limit; the WAF still applies, and the limiter logs a warning per request. |
+| **Stripe is the source of truth for plans** | Plans and limits follow signed webhooks, applied once; duplicates are acknowledged and skipped. | Plan changes are as fresh as the last webhook; the tenant config cache is evicted when one arrives. |
+
+### Failure modes
+
+- **Redis down:** requests are allowed (limiter fails open); tenant config falls back from Redis to the in-process
+  cache and Postgres.
+- **Silo database down:** only that tenant's requests fail; pooled tenants use a different connection pool.
+- **Export worker crashes mid-job:** SQS redelivers the message; a job already `done` is skipped. After
+  `tenantforge.worker.max-receives` attempts the job is marked failed, and the queue's redrive policy to the DLQ is the
+  backstop.
+- **Forged or misrouted queue message:** the worker binds the tenant from the message, so another tenant's export id
+  is simply not visible and the job is not run (`CrossTenantAccessIT`).
 
 ## Run it locally
 
