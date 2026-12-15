@@ -1,0 +1,67 @@
+# TenantForge: interview notes
+
+Short answers to the questions this project usually draws, each pointing at the code and the test that backs it.
+
+## How is one tenant kept out of another tenant's data?
+
+- Postgres Row-Level Security on every tenant table: `ENABLE` + `FORCE`, one policy comparing `tenant_id` with the
+  session setting `app.tenant_id`, with both `USING` (reads, updates, deletes) and `WITH CHECK` (inserts, updates)
+  (`db/tenant/V1__invoices_and_exports.sql`).
+- The API connects as `tf_app`: not the table owner, `NOSUPERUSER NOBYPASSRLS`. Migrations run as a separate owner role.
+- `TenantAwareDataSource` sets `app.tenant_id` on every connection checkout from `TenantContext` and clears it on
+  return. Unbound means the setting is empty, `nullif(...)` is null, and the policy matches no rows.
+- Repositories have no tenant filter on purpose, so the tests show the database doing the work.
+
+Tests: `TenantIsolationIT` (reads, forged inserts, `set row_security = off` refused, pool hygiene, silo placement) and
+`CrossTenantAccessIT` (unfiltered `UPDATE`/`DELETE` touch 0 foreign rows, moving a row to another tenant is refused,
+pooled vs silo, export jobs, a forged queue message, tenant in body/header ignored over HTTP, `ThreadLocal` cleared
+after requests, 300 concurrent mixed-tenant queries on the shared pool, and a schema guard that fails if any table in
+`app` lacks forced RLS and a tenant policy, in both the pooled and silo databases).
+
+## Where does the tenant come from?
+
+Only the verified JWT. `TenantResolutionFilter` requires exactly one `tenant_id` claim (403 `no_tenant` otherwise),
+looks the tenant up in the catalog, and refuses unknown or suspended tenants (403). No header or body field is read.
+No token is a 401 (`ApiIT`).
+
+## Why 404 and not 403 for another tenant's invoice?
+
+RLS hides the row, so from the caller's tenant it does not exist. Returning 403 would confirm the id is real.
+
+## What are the weak spots?
+
+- The database trusts the application to set `app.tenant_id`; the runtime role can call `set_config`. SQL injection
+  could change the tenant, so all SQL is JPA or parameterised `JdbcTemplate`.
+- `TenantContext` is a `ThreadLocal`. Work on another thread must be wrapped in `TenantContext.runAs(...)`; the SQS
+  worker does this per message. An unwrapped async call sees no rows rather than the wrong rows.
+
+## Pool and silo
+
+Small tenants share one database; an enterprise tenant can be marked `SILO` in the catalog with its own database.
+`TenantRoutingDataSource` picks the pool, `SiloDataSources` creates one small Hikari pool per silo on first use and
+migrates it first. The same migrations and RLS policies run in every database (`MigrationsIT`).
+
+## Rate limiting
+
+Per-tenant token bucket in Redis (`scripts/token_bucket.lua`): refill and take in one Lua script, using Redis `TIME`
+so every API instance shares one clock. Bucket size and refill rate come from the tenant's plan. Over the limit is
+`429` with `Retry-After` (at least 1 second). Redis unreachable: the limiter fails open and logs
+(`TokenBucketRateLimiterTest`). One tenant flooding does not affect another (`RateLimitIT`).
+
+## Stripe webhooks
+
+`StripeSignatureVerifier` checks the HMAC-SHA256 signature in constant time and rejects timestamps outside the
+tolerance window. `StripeWebhookService` inserts the event id into `catalog.processed_stripe_events` with
+`on conflict do nothing` in the same transaction as the plan change, so a redelivered event is acknowledged and
+skipped. The tenant config cache is evicted after commit so the next request sees the new limits (`StripeWebhookIT`).
+
+## Exports and the worker
+
+`POST /api/exports` records the job and sends the SQS message after commit (202). The worker binds the tenant from
+the message and runs the same unfiltered queries under RLS; the CSV goes to `tenants/{tenantId}/exports/...` in S3
+and is downloaded by presigned URL. A redelivered message for a finished job is a no-op (`ExportWorkerIT`, `ExportRedeliveryIT`).
+
+## What has not been done
+
+The AWS infrastructure (Terraform, EKS manifests, Argo CD) is written and validated in CI but has not been applied to
+a live account.

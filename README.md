@@ -22,12 +22,12 @@ Every row below is code in this repo plus a test that runs on every push.
 | **Hot tenant config** | Catalog lookups cached in-process → Redis (`tf:{tenantId}:config`) → Postgres; evicted when billing changes the plan | `StripeWebhookIT.anUpgradeChangesThePlanLimitsAndEntitlements` |
 | **Enterprise SSO** | Keycloak issues JWTs with `tenant_id` and `roles`; tenants can bring their own OIDC or SAML IdP, whose users are mapped into their tenant group | `KeycloakRealmIT` (4 tests, real Keycloak 26) |
 | **Billing just works** | Stripe is the source of truth; signed webhooks (HMAC, replay window) are applied once, duplicates acknowledged and skipped ([ADR 0003](docs/adr/0003-stripe-source-of-truth.md)) | `StripeWebhookIT` (4), `StripeSignatureVerifierTest` (4) |
-| **Slow work leaves the request path** | Exports go to SQS; workers (same image, `worker` profile) scale 0→20 on queue depth with KEDA; redrive to a DLQ with an alarm | `ExportWorkerIT` (LocalStack SQS + S3) |
+| **Slow work leaves the request path** | Exports go to SQS; workers (same image, `worker` profile) scale 0→20 on queue depth with KEDA; redrive to a DLQ with an alarm | `ExportWorkerIT` (LocalStack SQS + S3), `ExportRedeliveryIT` |
 | **Tenant files stay in their lane** | S3 keys under `tenants/{tenantId}/`, SSE-KMS with a dedicated key, IAM scoped to `tenants/*`, downloads by presigned URL | `ExportWorkerIT`, `scripts/demo.sh` |
 | **Zero-downtime schema changes** | Expand/contract Flyway migrations run per database; indexes built `CONCURRENTLY` ([docs/migrations.md](docs/migrations.md)) | `MigrationsIT` |
 | **See one tenant's traffic** | `tenant` tag on request metrics, tenant in every log line (MDC) and trace span; Grafana dashboard per tenant | `ApiIT.requestMetricsAreTaggedWithTheTenant` |
 
-CI runs 47 tests against real Postgres, Redis, LocalStack and Keycloak containers, then boots the whole stack with
+CI runs 48 tests against real Postgres, Redis, LocalStack and Keycloak containers, then boots the whole stack with
 Docker Compose and runs [`scripts/demo.sh`](scripts/demo.sh) against it. It also builds the Next.js app, validates
 the Kubernetes manifests (kubeconform) and the Terraform (`terraform validate`), and publishes images to GHCR.
 
@@ -184,7 +184,7 @@ k8s/                     Kustomize base + prod overlay (API, KEDA worker, web, K
 argocd/                  Argo CD application
 infra/terraform/         AWS infrastructure;  infra/scripts/ database bootstrap
 scripts/                 demo.sh, send-test-webhook.sh
-docs/                    ADRs and the migration playbook
+docs/                    ADRs, the migration playbook and interview notes
 ```
 
 ---
