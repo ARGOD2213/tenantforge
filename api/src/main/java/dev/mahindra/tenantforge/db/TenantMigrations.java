@@ -62,7 +62,14 @@ public class TenantMigrations implements InitializingBean {
         if (!m.matches()) {
             throw new IllegalArgumentException("Unsupported JDBC URL: " + db.url());
         }
-        String hostPort = host == null ? m.group(1) : host + ":" + (port == null ? 5432 : port);
+        String hostPort;
+        if (host == null) {
+            hostPort = m.group(1); // same server as the pooled database
+        } else if (port == null) {
+            hostPort = host + ":5432";
+        } else {
+            hostPort = host + ":" + port;
+        }
         String params = m.group(3) == null ? "" : m.group(3);
         return "jdbc:postgresql://" + hostPort + "/" + dbName + params;
     }
