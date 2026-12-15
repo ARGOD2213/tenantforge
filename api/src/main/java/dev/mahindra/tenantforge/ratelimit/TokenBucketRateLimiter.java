@@ -36,10 +36,16 @@ public class TokenBucketRateLimiter {
     @SuppressWarnings("unchecked")
     public Decision tryAcquire(UUID tenantId, Plan plan) {
         try {
+            // token_bucket.lua refills and spends in one atomic step, so parallel requests from one tenant on many
+            // API pods can't all read "1 token left" and all pass
             List<Object> result = redis.execute(SCRIPT, List.of(key(tenantId)),
                     String.valueOf(plan.ratePerSecond()), String.valueOf(plan.burst()), "1");
-            return new Decision(toLong(result.get(0)) == 1L, toLong(result.get(1)), toLong(result.get(2)));
+            boolean allowed = toLong(result.get(0)) == 1L;
+            long retryAfterMillis = toLong(result.get(1));
+            long tokensLeft = toLong(result.get(2));
+            return new Decision(allowed, retryAfterMillis, tokensLeft);
         } catch (DataAccessException e) {
+            // Fail OPEN: a Redis outage should not take the whole API down for every tenant
             log.warn("Rate limiter unavailable, allowing request for tenant {}: {}", tenantId, e.getMessage());
             return new Decision(true, 0, plan.burst());
         }
@@ -50,7 +56,10 @@ public class TokenBucketRateLimiter {
     }
 
     private static long toLong(Object value) {
-        return value instanceof Number n ? n.longValue() : Long.parseLong(String.valueOf(value));
+        if (value instanceof Number number) {
+            return number.longValue();
+        }
+        return Long.parseLong(String.valueOf(value));
     }
 
     public record Decision(boolean allowed, long retryAfterMillis, long remaining) {

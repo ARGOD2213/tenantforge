@@ -40,12 +40,18 @@ public class TenantRoutingDataSource extends AbstractDataSource {
     }
 
     DataSource target() {
-        Optional<UUID> id = TenantContext.current();
-        if (id.isEmpty()) {
+        Optional<UUID> tenantId = TenantContext.current();
+        if (tenantId.isEmpty()) {
+            // no tenant bound (startup, catalog work): the pooled database, where RLS then shows no tenant rows
             return pooled;
         }
-        Tenant tenant = catalog.find(id.get())
-                .orElseThrow(() -> new IllegalStateException("Tenant " + id.get() + " is not in the catalog"));
-        return tenant.silo() ? silos.forTenant(tenant) : pooled;
+        Optional<Tenant> tenant = catalog.find(tenantId.get());
+        if (tenant.isEmpty()) {
+            throw new IllegalStateException("Tenant " + tenantId.get() + " is not in the catalog");
+        }
+        if (tenant.get().silo()) {
+            return silos.forTenant(tenant.get());
+        }
+        return pooled;
     }
 }

@@ -34,6 +34,8 @@ public class SiloDataSources implements DisposableBean {
     }
 
     public DataSource forTenant(Tenant tenant) {
+        // computeIfAbsent on a ConcurrentHashMap: if two requests for a new silo arrive together, only one pool is
+        // created (and the schema migrated once); the other request waits and gets the same pool.
         return pools.computeIfAbsent(tenant.id(), id -> create(tenant));
     }
 
@@ -53,6 +55,8 @@ public class SiloDataSources implements DisposableBean {
 
     @Override
     public void destroy() {
-        pools.values().forEach(HikariDataSource::close);
+        for (HikariDataSource pool : pools.values()) {
+            pool.close();
+        }
     }
 }

@@ -84,7 +84,9 @@ public class SqsExportWorker implements SmartLifecycle {
                         .waitTimeSeconds(10)
                         .messageSystemAttributeNames(MessageSystemAttributeName.APPROXIMATE_RECEIVE_COUNT)
                         .build()).messages();
-                messages.forEach(this::handle);
+                for (Message message : messages) {
+                    handle(message);
+                }
             } catch (SdkException e) {
                 if (!running) {
                     return;
@@ -105,15 +107,17 @@ public class SqsExportWorker implements SmartLifecycle {
             return;
         }
         int receives = Integer.parseInt(message.attributes().getOrDefault(MessageSystemAttributeName.APPROXIMATE_RECEIVE_COUNT, "1"));
+        // The worker has no HTTP request and no JWT: the tenant comes from the message, and binding it here makes
+        // every database call below run under the same RLS rules as the API.
         TenantContext.runAs(body.tenantId(), () -> {
             MDC.put("tenant_id", body.tenantId().toString());
             try {
                 processor.run(body.exportId());
-                delete(message);
+                delete(message); // delete only after success: a crash before this line means SQS redelivers
             } catch (RuntimeException e) {
                 log.warn("Export {} failed (attempt {}): {}", body.exportId(), receives, e.getMessage());
                 if (receives >= maxReceives) {
-                    processor.markFailed(body.exportId(), e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+                    processor.markFailed(body.exportId(), errorText(e));
                     delete(message);
                 }
                 // otherwise leave it: it becomes visible again after the visibility timeout and is retried
@@ -124,7 +128,14 @@ public class SqsExportWorker implements SmartLifecycle {
     }
 
     private void delete(Message message) {
-        sqs.deleteMessage(r -> r.queueUrl(queueUrl).receiptHandle(message.receiptHandle()));
+        sqs.deleteMessage(request -> request.queueUrl(queueUrl).receiptHandle(message.receiptHandle()));
+    }
+
+    private static String errorText(RuntimeException e) {
+        if (e.getMessage() == null) {
+            return e.getClass().getSimpleName();
+        }
+        return e.getMessage();
     }
 
     private static void sleep(long millis) {

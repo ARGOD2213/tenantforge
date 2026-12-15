@@ -1,5 +1,6 @@
 package dev.mahindra.tenantforge.web;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -26,15 +27,25 @@ class MeController {
 
     @GetMapping("/api/me")
     Me me(@AuthenticationPrincipal Jwt jwt) {
-        Tenant t = catalog.find(TenantContext.require()).orElseThrow();
-        Plan p = catalog.plan(t.plan());
+        Tenant tenant = catalog.find(TenantContext.require()).orElseThrow();
+        Plan plan = catalog.plan(tenant.plan());
         String user = jwt.getClaimAsString("preferred_username");
+        if (user == null) {
+            user = jwt.getSubject();
+        }
+        // only our own roles; Keycloak also adds its default roles (offline_access, ...)
+        List<String> tenantRoles = new ArrayList<>();
+        for (String role : TenantClaims.roles(jwt)) {
+            if (role.startsWith("tenant_")) {
+                tenantRoles.add(role);
+            }
+        }
         return new Me(
-                user == null ? jwt.getSubject() : user,
-                TenantClaims.roles(jwt).stream().filter(r -> r.startsWith("tenant_")).toList(),
-                new TenantView(t.id(), t.slug(), t.name(), t.plan(), t.tier().name()),
-                new Limits(p.ratePerSecond(), p.burst()),
-                new Entitlements(p.exportsEnabled()));
+                user,
+                tenantRoles,
+                new TenantView(tenant.id(), tenant.slug(), tenant.name(), tenant.plan(), tenant.tier().name()),
+                new Limits(plan.ratePerSecond(), plan.burst()),
+                new Entitlements(plan.exportsEnabled()));
     }
 
     record Me(String user, List<String> roles, TenantView tenant, Limits limits, Entitlements entitlements) {

@@ -53,6 +53,7 @@ public class TenantResolutionFilter extends OncePerRequestFilter {
             chain.doFilter(request, response); // unauthenticated: the authorization filter answers 401
             return;
         }
+        // The tenant comes ONLY from the signed token, never from a header, path or body the client controls.
         Optional<UUID> tenantId = TenantClaims.tenantId(jwtAuth.getToken());
         if (tenantId.isEmpty()) {
             Problems.write(response, 403, "no_tenant", "The access token does not name exactly one tenant");
@@ -63,20 +64,31 @@ public class TenantResolutionFilter extends OncePerRequestFilter {
             Problems.write(response, 403, "tenant_unavailable", "Tenant is unknown or suspended");
             return;
         }
+
+        // From here until the request ends, every connection this thread takes is bound to this tenant
+        // (TenantAwareDataSource reads TenantContext).
         TenantContext.set(tenantId.get());
         request.setAttribute(TENANT_ATTRIBUTE, tenant.get().slug());
         MDC.put("tenant_id", tenant.get().slug());
-        Tracer t = tracer.getIfAvailable();
-        Span span = t == null ? null : t.currentSpan();
-        if (span != null) {
-            span.tag("tenant.id", tenantId.get().toString());
-            span.tag("tenant.tier", tenant.get().tier().name());
-        }
+        tagCurrentSpan(tenant.get());
         try {
             chain.doFilter(request, response);
         } finally {
+            // Servlet threads are reused: always clear, or the next request on this thread would inherit the tenant.
             TenantContext.clear();
             MDC.remove("tenant_id");
+        }
+    }
+
+    private void tagCurrentSpan(Tenant tenant) {
+        Tracer activeTracer = tracer.getIfAvailable();
+        if (activeTracer == null) {
+            return; // tracing is switched off
+        }
+        Span span = activeTracer.currentSpan();
+        if (span != null) {
+            span.tag("tenant.id", tenant.id().toString());
+            span.tag("tenant.tier", tenant.tier().name());
         }
     }
 }

@@ -1,8 +1,9 @@
 package dev.mahindra.tenantforge.export;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
+import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import org.springframework.stereotype.Component;
@@ -41,27 +42,47 @@ public class ExportProcessor {
         }
         job.running();
         StringBuilder csv = new StringBuilder("number,customer,amount,currency,status,issued_on,due_on\n");
-        AtomicInteger rows = new AtomicInteger();
+        int rows = 0;
+        // Streams rows from the database instead of loading them all; RLS limits the query to this tenant.
         try (Stream<Invoice> stream = invoices.streamAllByOrderByIssuedOnAscNumberAsc()) {
-            stream.forEach(i -> {
-                csv.append(cell(i.getNumber())).append(',')
-                        .append(cell(i.getCustomer())).append(',')
-                        .append(String.format("%d.%02d", i.getAmountCents() / 100, i.getAmountCents() % 100)).append(',')
-                        .append(i.getCurrency()).append(',')
-                        .append(i.getStatus()).append(',')
-                        .append(i.getIssuedOn()).append(',')
-                        .append(i.getDueOn() == null ? "" : i.getDueOn().toString()).append('\n');
-                rows.incrementAndGet();
-            });
+            Iterator<Invoice> iterator = stream.iterator();
+            while (iterator.hasNext()) {
+                csv.append(csvLine(iterator.next()));
+                rows++;
+            }
         }
+        // same key for the same export id: a redelivered message that gets this far overwrites the same file
         String key = TenantFileStorage.exportKey(TenantContext.require(), exportId);
         storage.put(key, csv.toString().getBytes(StandardCharsets.UTF_8), "text/csv");
-        job.done(key, rows.get());
+        job.done(key, rows);
+    }
+
+    private static String csvLine(Invoice invoice) {
+        String amount = String.format("%d.%02d", invoice.getAmountCents() / 100, invoice.getAmountCents() % 100);
+        String dueOn = "";
+        if (invoice.getDueOn() != null) {
+            dueOn = invoice.getDueOn().toString();
+        }
+        return cell(invoice.getNumber()) + ','
+                + cell(invoice.getCustomer()) + ','
+                + amount + ','
+                + invoice.getCurrency() + ','
+                + invoice.getStatus() + ','
+                + invoice.getIssuedOn() + ','
+                + dueOn + '\n';
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void markFailed(UUID exportId, String reason) {
-        exports.findById(exportId).ifPresent(job -> job.failed(reason.length() > 500 ? reason.substring(0, 500) : reason));
+        // REQUIRES_NEW: runs in its own transaction, so "failed" is saved even though run() rolled back
+        String shortReason = reason;
+        if (shortReason.length() > 500) {
+            shortReason = shortReason.substring(0, 500);
+        }
+        Optional<ExportJob> job = exports.findById(exportId);
+        if (job.isPresent()) {
+            job.get().failed(shortReason);
+        }
     }
 
     private static String cell(String value) {

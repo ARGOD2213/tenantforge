@@ -1,5 +1,6 @@
 package dev.mahindra.tenantforge.security;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -24,7 +25,17 @@ public final class TenantClaims {
 
     public static Optional<UUID> tenantId(Jwt jwt) {
         Object value = jwt.getClaims().get(TENANT);
-        Object single = value instanceof Collection<?> c ? (c.size() == 1 ? c.iterator().next() : null) : value;
+        // Keycloak sends a list (["<uuid>"]), dev tokens a plain string. A list must have exactly one entry:
+        // a user in two tenant groups is rejected rather than guessing which tenant they meant.
+        Object single;
+        if (value instanceof Collection<?> list) {
+            if (list.size() != 1) {
+                return Optional.empty();
+            }
+            single = list.iterator().next();
+        } else {
+            single = value;
+        }
         if (single == null) {
             return Optional.empty();
         }
@@ -40,9 +51,16 @@ public final class TenantClaims {
 
     public static List<String> roles(Jwt jwt) {
         Object value = jwt.getClaims().get(ROLES);
-        if (value instanceof Collection<?> c) {
-            return c.stream().map(Object::toString).toList();
+        if (value instanceof Collection<?> list) {
+            List<String> roles = new ArrayList<>();
+            for (Object role : list) {
+                roles.add(role.toString());
+            }
+            return roles;
         }
-        return value == null ? List.of() : List.of(value.toString());
+        if (value == null) {
+            return List.of();
+        }
+        return List.of(value.toString());
     }
 }

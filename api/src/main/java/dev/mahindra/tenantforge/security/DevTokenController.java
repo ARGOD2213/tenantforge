@@ -25,6 +25,7 @@ import org.springframework.web.server.ResponseStatusException;
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
 
 import dev.mahindra.tenantforge.TenantForgeProperties;
+import dev.mahindra.tenantforge.tenancy.Tenant;
 import dev.mahindra.tenantforge.tenancy.TenantCatalog;
 
 /**
@@ -53,18 +54,18 @@ class DevTokenController {
         if (!ROLES.contains(role)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "role must be one of " + ROLES);
         }
-        var t = catalog.findBySlug(tenant)
+        Tenant found = catalog.findBySlug(tenant)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "No tenant with slug " + tenant));
         Instant now = clock.instant();
         JwtClaimsSet claims = JwtClaimsSet.builder()
                 .issuer(SecurityConfig.DEV_ISSUER)
-                .subject(role + "@" + t.slug())
+                .subject(role + "@" + found.slug())
                 .issuedAt(now)
                 .expiresAt(now.plus(Duration.ofHours(1)))
-                .claim(TenantClaims.TENANT, t.id().toString())
+                .claim(TenantClaims.TENANT, found.id().toString())
                 .claim(TenantClaims.ROLES, List.of(role))
                 .build();
         String jwt = encoder.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(), claims)).getTokenValue();
-        return Map.of("access_token", jwt, "token_type", "Bearer", "expires_in", 3600, "tenant", t.slug());
+        return Map.of("access_token", jwt, "token_type", "Bearer", "expires_in", 3600, "tenant", found.slug());
     }
 }

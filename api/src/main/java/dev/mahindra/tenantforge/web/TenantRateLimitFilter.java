@@ -42,8 +42,12 @@ public class TenantRateLimitFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
+        // runs after TenantResolutionFilter, so the tenant is already bound for authenticated API calls
         Optional<UUID> tenantId = TenantContext.current();
-        Optional<Tenant> tenant = tenantId.flatMap(catalog::find);
+        Optional<Tenant> tenant = Optional.empty();
+        if (tenantId.isPresent()) {
+            tenant = catalog.find(tenantId.get());
+        }
         if (tenant.isEmpty()) {
             chain.doFilter(request, response);
             return;

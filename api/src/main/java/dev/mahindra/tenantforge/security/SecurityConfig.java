@@ -1,6 +1,9 @@
 package dev.mahindra.tenantforge.security;
 
 import java.nio.charset.StandardCharsets;
+import java.text.ParseException;
+import java.util.ArrayList;
+import java.util.List;
 
 import javax.crypto.spec.SecretKeySpec;
 
@@ -11,6 +14,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
 import org.springframework.security.oauth2.jwt.BadJwtException;
@@ -50,13 +54,14 @@ public class SecurityConfig {
     SecurityFilterChain api(HttpSecurity http, TenantCatalog catalog, TokenBucketRateLimiter limiter,
             ObjectProvider<Tracer> tracer, MeterRegistry meters) throws Exception {
         http.csrf(csrf -> csrf.disable())
-                .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/actuator/health/**", "/actuator/info", "/actuator/prometheus").permitAll()
                         .requestMatchers("/webhooks/stripe", "/dev/token", "/error").permitAll()
                         .requestMatchers("/api/**").authenticated()
                         .anyRequest().denyAll())
                 .oauth2ResourceServer(oauth -> oauth.jwt(jwt -> jwt.jwtAuthenticationConverter(authenticationConverter())))
+                // order matters: 1) JWT verified  2) tenant bound from the JWT  3) that tenant's rate limit spent
                 .addFilterAfter(new TenantResolutionFilter(catalog, tracer), BearerTokenAuthenticationFilter.class)
                 .addFilterAfter(new TenantRateLimitFilter(catalog, limiter, meters), TenantResolutionFilter.class);
         return http.build();
@@ -77,23 +82,32 @@ public class SecurityConfig {
         var key = new SecretKeySpec(security.devHmacSecret().getBytes(StandardCharsets.UTF_8), "HmacSHA256");
         NimbusJwtDecoder dev = NimbusJwtDecoder.withSecretKey(key).macAlgorithm(MacAlgorithm.HS256).build();
         dev.setJwtValidator(JwtValidators.createDefaultWithIssuer(DEV_ISSUER));
-        return token -> isHs256(token) ? dev.decode(token) : keycloak.decode(token);
+        return token -> {
+            if (isHs256(token)) {
+                return dev.decode(token);
+            }
+            return keycloak.decode(token);
+        };
     }
 
     private static boolean isHs256(String token) {
         try {
             return JWSAlgorithm.HS256.equals(JWTParser.parse(token).getHeader().getAlgorithm());
-        } catch (java.text.ParseException e) {
+        } catch (ParseException e) {
             throw new BadJwtException("Malformed token", e);
         }
     }
 
     static JwtAuthenticationConverter authenticationConverter() {
         JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
-        converter.setJwtGrantedAuthoritiesConverter(jwt -> TenantClaims.roles(jwt).stream()
-                .map(role -> new SimpleGrantedAuthority("ROLE_" + role))
-                .map(a -> (org.springframework.security.core.GrantedAuthority) a)
-                .toList());
+        // roles claim ["tenant_admin"] -> authority ROLE_tenant_admin, checked by @PreAuthorize("hasRole('tenant_admin')")
+        converter.setJwtGrantedAuthoritiesConverter(jwt -> {
+            List<GrantedAuthority> authorities = new ArrayList<>();
+            for (String role : TenantClaims.roles(jwt)) {
+                authorities.add(new SimpleGrantedAuthority("ROLE_" + role));
+            }
+            return authorities;
+        });
         return converter;
     }
 }

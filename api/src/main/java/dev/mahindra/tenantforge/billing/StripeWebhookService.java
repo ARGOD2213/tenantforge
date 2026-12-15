@@ -45,6 +45,8 @@ public class StripeWebhookService {
     public Outcome handle(JsonNode event) {
         String eventId = event.path("id").asText();
         String type = event.path("type").asText();
+        // The event id insert and the plan change commit together: if applying fails, the id rolls back too and
+        // Stripe's retry is processed normally. ON CONFLICT DO NOTHING makes a duplicate delivery insert 0 rows.
         Outcome outcome = catalogTx.execute(tx -> {
             int fresh = catalogJdbc.update(
                     "insert into catalog.processed_stripe_events (event_id, type) values (?, ?) on conflict (event_id) do nothing",
@@ -68,8 +70,7 @@ public class StripeWebhookService {
 
     private Outcome applySubscription(JsonNode subscription, boolean deleted) {
         String customer = text(subscription.path("customer"));
-        Optional<UUID> tenantId = parseUuid(text(subscription.path("metadata").path("tenant_id")))
-                .or(() -> Optional.ofNullable(customer).flatMap(catalog::findByStripeCustomer).map(Tenant::id));
+        Optional<UUID> tenantId = findTenant(subscription, customer);
         if (tenantId.isEmpty()) {
             return Outcome.ignored();
         }
@@ -78,7 +79,10 @@ public class StripeWebhookService {
             plan = "free";
         } else {
             String lookupKey = text(subscription.path("items").path("data").path(0).path("price").path("lookup_key"));
-            plan = lookupKey == null ? null : stripe.pricePlans().get(lookupKey);
+            plan = null;
+            if (lookupKey != null) {
+                plan = stripe.pricePlans().get(lookupKey);
+            }
             if (plan == null) {
                 log.warn("Stripe price lookup_key {} is not mapped to a plan; leaving tenant unchanged", lookupKey);
                 return Outcome.ignored();
@@ -88,13 +92,35 @@ public class StripeWebhookService {
         return new Outcome("processed", tenantId.get(), plan);
     }
 
+    /** Which tenant: the tenant_id we put in the subscription's metadata, else the tenant with this Stripe customer. */
+    private Optional<UUID> findTenant(JsonNode subscription, String customer) {
+        Optional<UUID> fromMetadata = parseUuid(text(subscription.path("metadata").path("tenant_id")));
+        if (fromMetadata.isPresent()) {
+            return fromMetadata;
+        }
+        if (customer == null) {
+            return Optional.empty();
+        }
+        Optional<Tenant> byCustomer = catalog.findByStripeCustomer(customer);
+        if (byCustomer.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(byCustomer.get().id());
+    }
+
     private static String text(JsonNode node) {
-        return node.isMissingNode() || node.isNull() ? null : node.asText();
+        if (node.isMissingNode() || node.isNull()) {
+            return null;
+        }
+        return node.asText();
     }
 
     private static Optional<UUID> parseUuid(String value) {
+        if (value == null) {
+            return Optional.empty();
+        }
         try {
-            return value == null ? Optional.empty() : Optional.of(UUID.fromString(value));
+            return Optional.of(UUID.fromString(value));
         } catch (IllegalArgumentException e) {
             return Optional.empty();
         }

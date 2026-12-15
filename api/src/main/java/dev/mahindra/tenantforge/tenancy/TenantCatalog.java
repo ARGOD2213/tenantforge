@@ -4,13 +4,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.Function;
-import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -58,14 +57,20 @@ public class TenantCatalog {
         this.clock = clock;
     }
 
+    /** Lookup order: this pod's memory → Redis (shared by all pods) → Postgres (the source of truth). */
     public Optional<Tenant> find(UUID id) {
         Instant now = clock.instant();
         Cached hit = local.get(id);
         if (hit != null && hit.expiresAt().isAfter(now)) {
             return Optional.of(hit.tenant());
         }
-        Optional<Tenant> tenant = fromRedis(id).or(() -> fromDatabase(id));
-        tenant.ifPresent(t -> local.put(id, new Cached(t, now.plus(ttl.localTtl()))));
+        Optional<Tenant> tenant = fromRedis(id);
+        if (tenant.isEmpty()) {
+            tenant = fromDatabase(id);
+        }
+        if (tenant.isPresent()) {
+            local.put(id, new Cached(tenant.get(), now.plus(ttl.localTtl())));
+        }
         return tenant;
     }
 
@@ -83,10 +88,15 @@ public class TenantCatalog {
     }
 
     public Plan plan(String code) {
+        // plans change rarely: reload at most once a minute (or when an unknown code shows up)
         if (plansLoadedAt.plusSeconds(60).isBefore(clock.instant()) || !plans.containsKey(code)) {
-            plans = jdbc.query("select code, rate_per_second, burst, exports_enabled from catalog.plans",
-                            (rs, i) -> new Plan(rs.getString(1), rs.getInt(2), rs.getInt(3), rs.getBoolean(4)))
-                    .stream().collect(Collectors.toUnmodifiableMap(Plan::code, Function.identity()));
+            List<Plan> rows = jdbc.query("select code, rate_per_second, burst, exports_enabled from catalog.plans",
+                    (rs, rowNum) -> new Plan(rs.getString(1), rs.getInt(2), rs.getInt(3), rs.getBoolean(4)));
+            Map<String, Plan> byCode = new HashMap<>();
+            for (Plan row : rows) {
+                byCode.put(row.code(), row);
+            }
+            plans = Map.copyOf(byCode); // replace the whole map at once (volatile field), never edit it in place
             plansLoadedAt = clock.instant();
         }
         Plan plan = plans.get(code);
@@ -128,6 +138,10 @@ public class TenantCatalog {
                 t.stripeCustomerId(), t.status()) == 1;
     }
 
+    /**
+     * Called after a plan change commits. Removes this pod's copy and the shared Redis copy; other pods' memory copies
+     * expire within the short local TTL.
+     */
     public void evict(UUID tenantId) {
         local.remove(tenantId);
         try {
@@ -140,8 +154,12 @@ public class TenantCatalog {
     private Optional<Tenant> fromRedis(UUID id) {
         try {
             String cached = redis.opsForValue().get(key(id));
-            return cached == null ? Optional.empty() : Optional.of(json.readValue(cached, Tenant.class));
+            if (cached == null) {
+                return Optional.empty();
+            }
+            return Optional.of(json.readValue(cached, Tenant.class));
         } catch (DataAccessException | JsonProcessingException e) {
+            // Redis down or a bad entry: just a cache miss, fall back to Postgres
             log.debug("Tenant cache miss for {} ({})", id, e.getMessage());
             return Optional.empty();
         }
@@ -150,13 +168,13 @@ public class TenantCatalog {
     private Optional<Tenant> fromDatabase(UUID id) {
         Optional<Tenant> tenant = jdbc.query("select " + COLUMNS + " from catalog.tenants where id = ?", this::map, id)
                 .stream().findFirst();
-        tenant.ifPresent(t -> {
+        if (tenant.isPresent()) {
             try {
-                redis.opsForValue().set(key(id), json.writeValueAsString(t), ttl.redisTtl());
+                redis.opsForValue().set(key(id), json.writeValueAsString(tenant.get()), ttl.redisTtl());
             } catch (DataAccessException | JsonProcessingException e) {
                 log.debug("Could not cache tenant {} in Redis ({})", id, e.getMessage());
             }
-        });
+        }
         return tenant;
     }
 
