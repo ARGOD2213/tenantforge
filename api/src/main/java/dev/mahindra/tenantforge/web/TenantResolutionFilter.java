@@ -6,6 +6,8 @@ import java.util.UUID;
 
 import org.slf4j.MDC;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.TransientDataAccessException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
@@ -59,7 +61,14 @@ public class TenantResolutionFilter extends OncePerRequestFilter {
             Problems.write(response, 403, "no_tenant", "The access token does not name exactly one tenant");
             return;
         }
-        Optional<Tenant> tenant = catalog.find(tenantId.get());
+        Optional<Tenant> tenant;
+        try {
+            tenant = catalog.find(tenantId.get());
+        } catch (DataAccessResourceFailureException | TransientDataAccessException e) {
+            // not in either cache and Postgres is down: we can't tell whether this tenant is active
+            Problems.storeUnavailable(response);
+            return;
+        }
         if (tenant.isEmpty() || !tenant.get().active()) {
             Problems.write(response, 403, "tenant_unavailable", "Tenant is unknown or suspended");
             return;

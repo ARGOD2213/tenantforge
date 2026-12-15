@@ -4,6 +4,8 @@ import java.io.IOException;
 import java.util.Optional;
 import java.util.UUID;
 
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.TransientDataAccessException;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import dev.mahindra.tenantforge.ratelimit.TokenBucketRateLimiter;
@@ -52,7 +54,13 @@ public class TenantRateLimitFilter extends OncePerRequestFilter {
             chain.doFilter(request, response);
             return;
         }
-        Plan plan = catalog.plan(tenant.get().plan());
+        Plan plan;
+        try {
+            plan = catalog.plan(tenant.get().plan());
+        } catch (DataAccessResourceFailureException | TransientDataAccessException e) {
+            Problems.storeUnavailable(response); // plans are re-read from Postgres once a minute
+            return;
+        }
         TokenBucketRateLimiter.Decision decision = limiter.tryAcquire(tenant.get().id(), plan);
         response.setHeader("X-RateLimit-Limit", String.valueOf(plan.burst()));
         response.setHeader("X-RateLimit-Remaining", String.valueOf(decision.remaining()));

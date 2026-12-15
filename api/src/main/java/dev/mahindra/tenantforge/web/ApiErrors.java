@@ -3,8 +3,11 @@ package dev.mahindra.tenantforge.web;
 import java.util.Map;
 import java.util.StringJoiner;
 
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.TransientDataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -28,6 +31,18 @@ class ApiErrors {
             return status.getReasonPhrase();
         }
         return e.getReason();
+    }
+
+    /**
+     * Postgres unreachable, or the transaction could not even start: a temporary condition, so the client is told to
+     * retry (503 + Retry-After) instead of getting a 500 that looks like a bug.
+     */
+    @ExceptionHandler({DataAccessResourceFailureException.class, TransientDataAccessException.class,
+            CannotCreateTransactionException.class})
+    ResponseEntity<Map<String, String>> storeUnavailable(RuntimeException e) {
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .header("Retry-After", "2")
+                .body(Map.of("error", "store_unavailable", "detail", "A backing store is unreachable, try again shortly"));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
