@@ -1,14 +1,17 @@
 package dev.mahindra.tenantforge.db;
 
+import java.sql.SQLException;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 import javax.sql.DataSource;
 
+import org.flywaydb.core.api.FlywayException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
+import org.springframework.dao.DataAccessResourceFailureException;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
@@ -41,7 +44,16 @@ public class SiloDataSources implements DisposableBean {
 
     private HikariDataSource create(Tenant tenant) {
         String url = migrations.siloUrl(tenant.dbHost(), tenant.dbPort(), tenant.dbName());
-        migrations.migrateTenantSchema(url);
+        try {
+            migrations.migrateTenantSchema(url);
+        } catch (FlywayException e) {
+            if (isConnectionFailure(e)) {
+                // the silo is down: report it like any unreachable database (503 for this tenant), and since
+                // computeIfAbsent caches nothing when this throws, the next request simply tries again
+                throw new DataAccessResourceFailureException("Silo database of tenant " + tenant.slug() + " is unreachable", e);
+            }
+            throw e;
+        }
         HikariConfig config = new HikariConfig();
         config.setPoolName("silo-" + tenant.slug());
         config.setJdbcUrl(url);
@@ -51,6 +63,16 @@ public class SiloDataSources implements DisposableBean {
         config.setMinimumIdle(0);
         log.info("Opened a dedicated pool for silo tenant {}", tenant.slug());
         return new HikariDataSource(config);
+    }
+
+    /** SQLState class 08 = connection exception (refused, dropped, unknown host...). */
+    private static boolean isConnectionFailure(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof SQLException sql && sql.getSQLState() != null && sql.getSQLState().startsWith("08")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
