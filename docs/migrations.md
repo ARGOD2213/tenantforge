@@ -37,6 +37,8 @@ where id in (select id from app.invoices where due_on is null limit 5000);
 
 ### Contract (N+2), as `db/tenant/V4__invoices_due_on_contract.sql`
 
+Not in the repo yet: it ships only after the backfill has run everywhere. The planned file:
+
 ```sql
 -- NOT VALID: takes a brief lock, does not scan the table
 alter table app.invoices add constraint invoices_due_on_not_null check (due_on is not null) not valid;
